@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cached_property
 from typing import Any, BinaryIO, Protocol
 
 import boto3
@@ -12,6 +13,18 @@ class S3Client(Protocol):
     bucket: str
 
     def put_object(self, key: str, body: bytes | BinaryIO, content_length: int | None = None) -> None:
+        ...
+
+    def create_multipart_upload(self, key: str) -> str:
+        ...
+
+    def upload_part(self, key: str, upload_id: str, part_number: int, body: bytes) -> str:
+        ...
+
+    def complete_multipart_upload(self, key: str, upload_id: str, parts: list[dict[str, str | int]]) -> None:
+        ...
+
+    def abort_multipart_upload(self, key: str, upload_id: str) -> str:
         ...
 
     def get_object_stream(self, key: str) -> BinaryIO:
@@ -33,21 +46,57 @@ class S3Client(Protocol):
 class BotoS3Client:
     def __init__(self, settings: S3Settings) -> None:
         self.bucket = settings.bucket
-        self._client = boto3.client(
+        self._settings = settings
+        self._client = self._connect()
+
+    def _connect(self, **options: Any) -> Any:
+        settings = self._settings
+        return boto3.client(
             "s3",
             endpoint_url=settings.endpoint_url,
             aws_access_key_id=settings.access_key_id,
             aws_secret_access_key=settings.secret_access_key,
             region_name=settings.region,
             use_ssl=settings.use_ssl,
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}, **options),
         )
+
+    @cached_property
+    def _multipart_initiator(self) -> Any:
+        # Retrying a lost create response could leave an extra upload with an unknown ID.
+        return self._connect(retries={"total_max_attempts": 1})
 
     def put_object(self, key: str, body: bytes | BinaryIO, content_length: int | None = None) -> None:
         kwargs = {"Bucket": self.bucket, "Key": key, "Body": body}
         if content_length is not None:
             kwargs["ContentLength"] = content_length
         self._client.put_object(**kwargs)
+
+    def create_multipart_upload(self, key: str) -> str:
+        response = self._multipart_initiator.create_multipart_upload(Bucket=self.bucket, Key=key)
+        upload_id = response["UploadId"]
+        if not upload_id:
+            raise ValueError("S3 did not return a multipart upload ID")
+        return upload_id
+
+    def upload_part(self, key: str, upload_id: str, part_number: int, body: bytes) -> str:
+        response = self._client.upload_part(
+            Bucket=self.bucket, Key=key, UploadId=upload_id, PartNumber=part_number,
+            Body=body, ContentLength=len(body),
+        )
+        return response["ETag"]
+
+    def complete_multipart_upload(self, key: str, upload_id: str, parts: list[dict[str, str | int]]) -> None:
+        self._client.complete_multipart_upload(
+            Bucket=self.bucket, Key=key, UploadId=upload_id, MultipartUpload={"Parts": parts},
+        )
+
+    def abort_multipart_upload(self, key: str, upload_id: str) -> str:
+        try:
+            self._client.abort_multipart_upload(Bucket=self.bucket, Key=key, UploadId=upload_id)
+        except self._client.exceptions.NoSuchUpload:
+            return "not_found"
+        return "aborted"
 
     def get_object_stream(self, key: str) -> BinaryIO:
         response = self._client.get_object(Bucket=self.bucket, Key=key)

@@ -191,19 +191,30 @@ def _measure_upload(
     journal: RunJournal | None = None,
     identity: dict | None = None,
 ) -> OperationSample:
+    multipart = workload.multipart
+    use_multipart = multipart is not None and workload.object_size >= multipart.threshold
+    if use_multipart and journal is None:
+        raise ValueError("Multipart uploads require a run journal")
     if journal is not None:
-        journal.record_object(key, "planned", identity)
+        journal.record_object(key, "planned", identity, multipart_status="initiating" if use_multipart else None)
     started_at = datetime.now(UTC).isoformat()
     started = time.perf_counter()
     try:
-        client.put_object(key, body, content_length=workload.object_size)
+        if use_multipart:
+            assert multipart is not None and journal is not None
+            _upload_multipart(client, journal, key, body, workload.object_size, multipart.part_size)
+        else:
+            client.put_object(key, body, content_length=workload.object_size)
     except (Exception, KeyboardInterrupt):
         if journal is not None:
             journal.record_object(key, "upload_uncertain")
         raise
     duration = time.perf_counter() - started
     if journal is not None:
-        journal.record_object(key, "uploaded")
+        journal.record_object(key, "uploaded", multipart_status="completed" if use_multipart else None)
+    details = {"content_identity": identity}
+    if multipart is not None:
+        details["upload"] = multipart.upload_details(workload.object_size)
     return OperationSample(
         workload=workload.name,
         operation=workload.operation.value,
@@ -212,8 +223,32 @@ def _measure_upload(
         duration_seconds=duration,
         started_at=started_at,
         repeat_index=repeat_index,
-        details=json.dumps({"content_identity": identity}, sort_keys=True),
+        details=json.dumps(details, sort_keys=True),
     )
+
+
+def _upload_multipart(
+    client: S3Client, journal: RunJournal, key: str, body: DeterministicBytesStream,
+    size: int, part_size: int,
+) -> None:
+    step = journal.step
+    journal.step = f"{step}:multipart_create"
+    upload_id = client.create_multipart_upload(key)
+    journal.record_object(key, "uploading", multipart_status="uploading", upload_id=upload_id)
+    parts: list[dict[str, str | int]] = []
+    for part_number, offset in enumerate(range(0, size, part_size), start=1):
+        journal.step = f"{step}:multipart_part:{part_number}"
+        length = min(part_size, size - offset)
+        part = body.read(length)
+        if len(part) != length:
+            raise ValueError("Multipart source ended before the expected length")
+        etag = client.upload_part(key, upload_id, part_number, part)
+        parts.append({"PartNumber": part_number, "ETag": etag})
+        del part
+    journal.step = f"{step}:multipart_complete"
+    journal.record_object(key, "uploading", multipart_status="completing")
+    client.complete_multipart_upload(key, upload_id, parts)
+    journal.step = step
 
 
 def _measure_download(

@@ -1,0 +1,35 @@
+# Supply the confirmed RGW endpoint, region, and credentials via S3_* environment variables.
+[s3]
+endpoint_url = ""
+bucket = "zhang-rep"
+region = ""
+use_ssl = false
+
+[run]
+name = "ceph-rep-io-10gib-pilot"
+output_dir = "results/ceph-rep"
+seed = 42
+repeats = 1
+cleanup = true
+
+[[workloads]]
+name = "pilot-seq-write"
+operation = "seqwrite"
+object_size = "10GiB"
+chunk_size = "8MiB"
+key_prefix = "pilot/10gib"
+multipart = { threshold = "64MiB", part_size = "64MiB", concurrency = 1 }
+
+[[workloads]]
+name = "pilot-seq-read"
+operation = "seqread"
+object_size = "10GiB"
+chunk_size = "8MiB"
+key_prefix = "pilot/10gib"
+source_workload = "pilot-seq-write"
+
+[experiment]
+experiment_id = "ceph-io-10gib-pilot-v1"
+backend = "ceph"
+storage_policy = "rep3"
+pair_index = 1

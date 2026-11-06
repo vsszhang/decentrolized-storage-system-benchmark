@@ -174,7 +174,10 @@ class RunJournal:
         if not key.startswith(self.prefix + "/") or any(part in {".", ".."} for part in key.split("/")):
             raise ValueError("Object is outside this run's ownership prefix")
 
-    def record_object(self, key: str, state: str, content_identity: dict[str, Any] | None = None) -> None:
+    def record_object(
+        self, key: str, state: str, content_identity: dict[str, Any] | None = None, *,
+        multipart_status: str | None = None, upload_id: str | None = None,
+    ) -> None:
         self._assert_owned(key)
         if state == "planned":
             if key in self._owned_keys:
@@ -182,10 +185,14 @@ class RunJournal:
             self._owned_keys.add(key)
         elif key not in self._owned_keys:
             raise ValueError("Object has no write intent in this run")
-        previous = self.objects.get(key, {})
-        self.objects[key] = {**previous, "bucket": self.bucket, "key": key, "state": state, "upload_id": None}
+        item = self.objects.setdefault(key, {"bucket": self.bucket, "key": key, "upload_id": None})
+        item["state"] = state
         if content_identity is not None:
-            self.objects[key]["content_identity"] = content_identity
+            item["content_identity"] = content_identity
+        if multipart_status is not None:
+            item["multipart_status"] = multipart_status
+        if upload_id is not None:
+            item["upload_id"] = upload_id
         self._save_objects()
 
     def _save_objects(self) -> None:
@@ -200,20 +207,29 @@ class RunJournal:
             if item["state"] == "deleted":
                 continue
             key = item["key"]
+            step = "cleanup"
             try:
                 self._assert_owned(key)
                 if client.bucket != self.bucket or item["bucket"] != self.bucket or key not in self._owned_keys:
                     raise ValueError("Cleanup target does not belong to this run")
-                if item["upload_id"] is not None:
-                    raise ValueError("Multipart cleanup is not implemented in this stage")
+                if item.get("multipart_status") in {"initiating", "uploading", "completing"}:
+                    step = "abort_multipart"
+                    if item["upload_id"] is None:
+                        item["multipart_abort"] = "unknown_upload_id"
+                        raise ValueError("Cannot abort multipart upload without its upload ID")
+                    if item.get("multipart_abort") not in {"aborted", "not_found"}:
+                        item["multipart_abort"] = "failed"
+                        item["multipart_abort"] = client.abort_multipart_upload(key, item["upload_id"])
+                        self._save_objects()
+                    step = "cleanup"
                 client.delete_object(key)
                 item["state"] = "deleted"
                 if self.metadata["benchmark_type"] == "check":
                     self.metadata["checks"].append({"step": "delete", "status": "passed"})
                 self.log("Owned object deleted")
             except (Exception, KeyboardInterrupt) as exc:
-                item["state"] = "delete_failed"
-                self.metadata["cleanup_errors"].append(error_record(exc, "cleanup"))
+                item["state"] = "abort_failed" if step == "abort_multipart" else "delete_failed"
+                self.metadata["cleanup_errors"].append(error_record(exc, step))
                 if self.metadata["benchmark_type"] == "check":
                     self.metadata["checks"].append({"step": "delete", "status": "failed",
                                                      "error": error_record(exc, "cleanup")})

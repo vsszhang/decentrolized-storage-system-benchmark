@@ -10,6 +10,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 IO_GENERATOR_VERSION = "logical-sha256-repeat-v2"
+S3_MAX_PART_SIZE = 5 * 1024**3
+S3_MAX_PARTS = 10_000
 
 
 class Operation(StrEnum):
@@ -52,6 +54,23 @@ class ExperimentConfig:
 
 
 @dataclass(frozen=True)
+class MultipartConfig:
+    threshold: int
+    part_size: int
+    concurrency: int = 1
+
+    def upload_details(self, object_size: int) -> dict[str, str | int]:
+        if object_size < self.threshold:
+            return {"method": "single_put"}
+        return {
+            "method": "multipart",
+            "part_size": self.part_size,
+            "part_count": (object_size + self.part_size - 1) // self.part_size,
+            "concurrency": self.concurrency,
+        }
+
+
+@dataclass(frozen=True)
 class WorkloadConfig:
     name: str
     operation: Operation
@@ -60,6 +79,7 @@ class WorkloadConfig:
     chunk_size: int = 8 * 1024 * 1024
     key_prefix: str = "benchmark"
     source_workload: str | None = None
+    multipart: MultipartConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +231,10 @@ def write_config(path: Path, config: BenchmarkConfig) -> None:
         )
         if workload.source_workload is not None:
             lines.append(f"source_workload = {_toml_value(workload.source_workload)}")
+        if workload.multipart is not None:
+            multipart = workload.multipart
+            lines.append(f"multipart = {{ threshold = {multipart.threshold}, part_size = {multipart.part_size}, "
+                         f"concurrency = {multipart.concurrency} }}")
         lines.append("")
 
     for workload in config.cog_workloads:
@@ -267,7 +291,15 @@ def _load_workload_config(raw: dict[str, Any]) -> WorkloadConfig:
         chunk_size=parse_size(raw.get("chunk_size", 8 * 1024 * 1024)),
         key_prefix=str(raw.get("key_prefix", "benchmark")).strip("/"),
         source_workload=raw.get("source_workload"),
+        multipart=_load_multipart(raw["multipart"]) if "multipart" in raw else None,
     )
+
+
+def _load_multipart(raw: Any) -> MultipartConfig:
+    if not isinstance(raw, dict):
+        raise ValueError("workload.multipart must be a TOML table")
+    _require_keys(raw, "threshold", "part_size")
+    return MultipartConfig(parse_size(raw["threshold"]), parse_size(raw["part_size"]), raw.get("concurrency", 1))
 
 
 def _load_cog_workload_config(raw: dict[str, Any]) -> CogWorkloadConfig:
@@ -332,6 +364,19 @@ def _validate_config(config: BenchmarkConfig, *, require_workloads: bool = True)
             raise ValueError(f"workload {workload.name} iterations must be positive")
         if workload.chunk_size <= 0:
             raise ValueError(f"workload {workload.name} chunk_size must be positive")
+        multipart = workload.multipart
+        if multipart is not None:
+            if workload.operation not in {Operation.SEQWRITE, Operation.RANDOMWRITE}:
+                raise ValueError("multipart settings require a write workload")
+            if type(multipart.threshold) is not int or not 0 < multipart.threshold <= S3_MAX_PART_SIZE:
+                raise ValueError("multipart threshold must be positive and at most 5 GiB")
+            if type(multipart.part_size) is not int or not 5 * 1024**2 <= multipart.part_size <= S3_MAX_PART_SIZE:
+                raise ValueError("multipart part_size must be between 5 MiB and 5 GiB")
+            if type(multipart.concurrency) is not int or multipart.concurrency != 1:
+                raise ValueError("multipart concurrency must be 1")
+            if (workload.object_size >= multipart.threshold
+                    and workload.object_size > multipart.part_size * S3_MAX_PARTS):
+                raise ValueError("multipart upload would exceed 10000 parts; increase part_size")
         names.add(workload.name)
 
     for workload in config.workloads:

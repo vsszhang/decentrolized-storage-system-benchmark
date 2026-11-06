@@ -7,7 +7,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import asdict
 
-from storage_benchmark.config import IO_GENERATOR_VERSION, parse_size
+from storage_benchmark.config import IO_GENERATOR_VERSION, MultipartConfig, parse_size
 from storage_benchmark.metrics import OperationSample, summarize_samples
 
 
@@ -64,6 +64,10 @@ def _sha(value) -> bool:
 def _data_signature(run) -> tuple[dict, list[str]]:
     meta, config = run.metadata, run.config
     issues, signature = [], {}
+    uploads = {
+        w["name"]: MultipartConfig(**w["multipart"]).upload_details(parse_size(w["object_size"]))
+        for w in config.get("workloads", []) if "multipart" in w
+    }
     if config.get("workloads"):
         writes = {w["name"]: w for w in config["workloads"] if w["operation"] in {"seqwrite", "randomwrite"}}
         repeats = config["run"]["repeats"]
@@ -105,11 +109,14 @@ def _data_signature(run) -> tuple[dict, list[str]]:
         details = json.loads(sample.get("details") or "{}")
         if sample["operation"] in {"seqwrite", "seqread", "randomwrite", "randomread"} and not details.get("content_identity"):
             issues.append("sample_content_identity_missing")
+        if (sample["operation"] in {"seqwrite", "randomwrite"} and sample["workload"] in uploads
+                and details.get("upload") != uploads[sample["workload"]]):
+            issues.append("sample_upload_settings_mismatch")
         if sample["operation"] in {"randomwindow", "tilewindow"} and not details.get("window"):
             issues.append("sample_window_missing")
         sequence.append([sample["workload"], sample["operation"], sample["repeat_index"], sample["bytes_count"],
                          details.get("content_identity"), details.get("band_indexes"), details.get("window"),
-                         details.get("timing_scope"), details.get("bytes_semantics")])
+                         details.get("timing_scope"), details.get("bytes_semantics"), details.get("upload")])
     signature["access_sequence"] = sequence
     return signature, issues
 
@@ -181,7 +188,7 @@ def validate_pairs(runs) -> dict:
         for run in group:
             try:
                 method, issues = _signature(run)
-            except (KeyError, TypeError, ValueError, AttributeError):
+            except (KeyError, TypeError, ValueError, AttributeError, ZeroDivisionError):
                 method, issues = {}, ["invalid_pair_evidence"]
             methods.append(method)
             reasons.extend(f"{run.run_id}:{issue}" for issue in issues)
