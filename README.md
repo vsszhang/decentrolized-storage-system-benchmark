@@ -110,7 +110,30 @@ Window sample timing stops immediately after `dataset.read`; metadata recording
 and reference verification are outside that timer. Full-read timing includes
 open/read/close. The historical baseline can still be viewed descriptively;
 the changed generator and timing method are not silently treated as identical.
-Multipart support and actual Ceph deployment/acceptance remain later tasks.
+
+### Ceph 10 GiB pilot
+
+The pilot profiles generate one 10 GiB object per bucket. They use a 64 MiB
+multipart threshold and 160 serial 64 MiB parts, then perform a timed read and a
+separate content and SHA-256 check using 8 MiB chunks. The effective settings
+are saved in `run_config.toml` and the method is recorded in the write sample.
+Write workloads below their configured threshold use single PUT. Profiles
+without `multipart` keep the original single PUT path.
+
+After the server access regression and quota check, use the same RGW connection
+settings and pair index for both profiles:
+
+```bash
+uv run storage-benchmark run --config configs/ceph-rep-io-10gib-pilot.toml --pair-index 1
+uv run storage-benchmark run --config configs/ceph-ec-io-10gib-pilot.toml --pair-index 1
+```
+
+The pilot enables cleanup for its own objects. `created_objects.json` records
+the upload ID before sending parts, and records abort or residual evidence on
+failure. Initiation uses a single request attempt because retrying a lost create
+response can leave an upload with an unknown ID. With `cleanup=false`, uploads
+and objects are retained for inspection. Record client peak memory during the
+server pilot.
 
 ### Existing MinIO profiles
 
