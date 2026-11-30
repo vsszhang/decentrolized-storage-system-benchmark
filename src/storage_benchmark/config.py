@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import tomllib
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -80,6 +81,8 @@ class WorkloadConfig:
     key_prefix: str = "benchmark"
     source_workload: str | None = None
     multipart: MultipartConfig | None = None
+    source_file: Path | None = None
+    source_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -231,6 +234,9 @@ def write_config(path: Path, config: BenchmarkConfig) -> None:
         )
         if workload.source_workload is not None:
             lines.append(f"source_workload = {_toml_value(workload.source_workload)}")
+        if workload.source_file is not None:
+            lines.append(f"source_file = {_toml_value(str(workload.source_file))}")
+            lines.append(f"source_sha256 = {_toml_value(workload.source_sha256)}")
         if workload.multipart is not None:
             multipart = workload.multipart
             lines.append(f"multipart = {{ threshold = {multipart.threshold}, part_size = {multipart.part_size}, "
@@ -292,6 +298,8 @@ def _load_workload_config(raw: dict[str, Any]) -> WorkloadConfig:
         key_prefix=str(raw.get("key_prefix", "benchmark")).strip("/"),
         source_workload=raw.get("source_workload"),
         multipart=_load_multipart(raw["multipart"]) if "multipart" in raw else None,
+        source_file=Path(raw["source_file"]) if "source_file" in raw else None,
+        source_sha256=raw.get("source_sha256"),
     )
 
 
@@ -364,6 +372,13 @@ def _validate_config(config: BenchmarkConfig, *, require_workloads: bool = True)
             raise ValueError(f"workload {workload.name} iterations must be positive")
         if workload.chunk_size <= 0:
             raise ValueError(f"workload {workload.name} chunk_size must be positive")
+        if workload.source_file is not None or workload.source_sha256 is not None:
+            if workload.operation != Operation.SEQWRITE:
+                raise ValueError("File sources require a seqwrite workload")
+            if workload.source_file is None or not workload.source_file.is_absolute():
+                raise ValueError("source_file must be an absolute path")
+            if not isinstance(workload.source_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", workload.source_sha256):
+                raise ValueError("source_sha256 must be a lowercase SHA-256 digest")
         multipart = workload.multipart
         if multipart is not None:
             if workload.operation not in {Operation.SEQWRITE, Operation.RANDOMWRITE}:

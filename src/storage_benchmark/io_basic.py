@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import random
 import time
 from collections.abc import MutableMapping
 from datetime import UTC, datetime
+from typing import BinaryIO
 
 from storage_benchmark.config import IO_GENERATOR_VERSION, Operation, WorkloadConfig
 from storage_benchmark.metrics import OperationSample
@@ -116,8 +118,15 @@ def seqwrite(
     for index in range(workload.iterations):
         key = f"{workload.key_prefix}/{workload.name}/{index:06d}.bin"
         identity = content_identity(workload, index, data_seed)
-        stream = content_stream(identity)
-        record_sample(samples, _measure_upload(workload, client, key, stream, repeat_index, journal, identity), journal)
+        source = workload.source_file
+        if source is not None and not source.is_file():
+            raise ValueError("source_file must be a regular file")
+        stream = source.open("rb") if source is not None else content_stream(identity)
+        with stream:
+            if source is not None and os.fstat(stream.fileno()).st_size != workload.object_size:
+                raise ValueError("Source file length differs from workload object_size")
+            sample = _measure_upload(workload, client, key, stream, repeat_index, journal, identity)
+        record_sample(samples, sample, journal)
         keys.append(key)
     return keys
 
@@ -186,7 +195,7 @@ def _measure_upload(
     workload: WorkloadConfig,
     client: S3Client,
     key: str,
-    body: DeterministicBytesStream,
+    body: BinaryIO,
     repeat_index: int = 1,
     journal: RunJournal | None = None,
     identity: dict | None = None,
@@ -228,7 +237,7 @@ def _measure_upload(
 
 
 def _upload_multipart(
-    client: S3Client, journal: RunJournal, key: str, body: DeterministicBytesStream,
+    client: S3Client, journal: RunJournal, key: str, body: BinaryIO,
     size: int, part_size: int,
 ) -> None:
     step = journal.step
@@ -245,6 +254,8 @@ def _upload_multipart(
         etag = client.upload_part(key, upload_id, part_number, part)
         parts.append({"PartNumber": part_number, "ETag": etag})
         del part
+    if body.read(1):
+        raise ValueError("Multipart source exceeds the expected length")
     journal.step = f"{step}:multipart_complete"
     journal.record_object(key, "uploading", multipart_status="completing")
     client.complete_multipart_upload(key, upload_id, parts)
@@ -288,6 +299,9 @@ def _measure_download(
 
 
 def content_identity(workload: WorkloadConfig, index: int, seed: int) -> dict:
+    if workload.source_file is not None:
+        return {"source_sha256": workload.source_sha256, "workload": workload.name,
+                "index": index, "size": workload.object_size, "chunk_size": workload.chunk_size}
     return {"generator": IO_GENERATOR_VERSION, "seed": seed, "workload": workload.name,
             "index": index, "size": workload.object_size, "chunk_size": workload.chunk_size}
 
@@ -304,7 +318,8 @@ def verify_io(client: S3Client, journal: RunJournal) -> None:
         identity = item.get("content_identity")
         if identity is None:
             continue
-        expected = content_stream(identity)
+        source_sha256 = identity.get("source_sha256")
+        expected = content_stream(identity) if source_sha256 is None else None
         entry = {"bucket": item["bucket"], "object_key": item["key"], "content_identity": identity,
                  "coverage": "full_object", "bytes_checked": 0, "sha256": None, "status": "running"}
         journal.metadata["io_verification"].append(entry)
@@ -314,7 +329,7 @@ def verify_io(client: S3Client, journal: RunJournal) -> None:
             stream = client.get_object_stream(item["key"])
             digest = hashlib.sha256()
             while chunk := stream.read(identity["chunk_size"]):
-                if chunk != expected.read(len(chunk)):
+                if expected is not None and chunk != expected.read(len(chunk)):
                     entry["error"] = "content_mismatch"
                     raise ValueError("Object content differs from its logical data identity")
                 digest.update(chunk)
@@ -322,7 +337,11 @@ def verify_io(client: S3Client, journal: RunJournal) -> None:
             if entry["bytes_checked"] != identity["size"]:
                 entry["error"] = "length_mismatch"
                 raise ValueError("Object length differs from its logical data identity")
-            entry.update(status="passed", sha256=digest.hexdigest())
+            entry["sha256"] = digest.hexdigest()
+            if source_sha256 is not None and entry["sha256"] != source_sha256:
+                entry["error"] = "sha256_mismatch"
+                raise ValueError("Object SHA-256 differs from the configured source SHA-256")
+            entry["status"] = "passed"
         except (Exception, KeyboardInterrupt):
             entry["status"] = "failed"
             raise

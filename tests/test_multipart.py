@@ -258,3 +258,57 @@ def test_pilot_profiles_have_equal_10gib_methods():
     assert write.multipart.upload_details(write.object_size) == {
         "method": "multipart", "part_size": 64 * MIB, "part_count": 160, "concurrency": 1,
     }
+
+
+@pytest.mark.parametrize("case", ["match", "wrong_sha256", "wrong_size"])
+def test_local_file_multipart_and_reference_verification(pilot, tmp_path, case):
+    profile, output, _, create, transfer = pilot
+    source = tmp_path / "source.tif"
+    data = b"\xa7" * PART_SIZE + bytes(range(TAIL_SIZE))
+    source.write_bytes(data if case != "wrong_size" else data[:-1])
+    digest = hashlib.sha256(data).hexdigest()
+    reference = "0" * 64 if case == "wrong_sha256" else digest
+    profile.write_text(profile.read_text().replace(
+        "multipart =", f"source_file = {json.dumps(str(source))}\nsource_sha256 = \"{reference}\"\nmultipart =",
+    ))
+
+    if case == "wrong_size":
+        assert cli.run(profile) == 1
+        run = load_run_result(output)
+        assert run.samples == []
+        assert json.loads((output / "created_objects.json").read_text()) == []
+        assert run.metadata["error"]["step"] == "seqwrite:write"
+        return
+
+    _create_upload(create)
+    transfer.add_response("upload_part", {"ETag": '"1"'}, _part_request(1, PART_SIZE, data[:PART_SIZE]))
+    transfer.add_response("upload_part", {"ETag": '"2"'}, _part_request(2, TAIL_SIZE, data[PART_SIZE:]))
+    transfer.add_response("complete_multipart_upload", {}, _complete_request(2))
+    for _ in range(2):
+        transfer.add_response("get_object", {"Body": io.BytesIO(data)}, OBJECT)
+    transfer.add_response("delete_object", {}, OBJECT)
+
+    assert cli.run(profile) == (0 if case == "match" else 1)
+    run = load_run_result(output)
+    assert source.read_bytes() == data
+    assert run.config["workloads"][0]["source_file"] == str(source)
+    assert run.config["workloads"][0]["source_sha256"] == reference
+    assert {entry["kind"] for entry in run.metadata["dataset_manifest"]} == {"file_io"}
+    assert run.metadata["cleanup_status"] == "completed"
+    assert _created_object(output)["state"] == "deleted"
+    assert [row["operation"] for row in run.samples] == ["seqwrite", "seqread"]
+    verification, = run.metadata["io_verification"]
+    assert (verification["coverage"], verification["bytes_checked"], verification["sha256"]) == (
+        "full_object", SIZE, digest,
+    )
+    if case == "wrong_sha256":
+        assert (verification["status"], verification["error"]) == ("failed", "sha256_mismatch")
+        return
+
+    assert verification["status"] == "passed"
+    assert validate_pairs([run])["pairs"][0]["reasons"] == ["expected_one_rep3_and_one_ec4_2"]
+    run.samples[-1]["object_key"] = "unverified-object"
+    verification["sha256"] = "0" * 64
+    reasons = validate_pairs([run])["pairs"][0]["reasons"]
+    assert "local-run:sample_file_identity_mismatch" in reasons
+    assert "local-run:io_content_not_verified" in reasons

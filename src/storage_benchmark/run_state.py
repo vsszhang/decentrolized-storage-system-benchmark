@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from storage_benchmark.config import BenchmarkConfig, IO_GENERATOR_VERSION, S3Settings, write_config
+from storage_benchmark.config import BenchmarkConfig, IO_GENERATOR_VERSION, Operation, S3Settings, write_config
 from storage_benchmark.metrics import MetricRecord, OperationSample, write_metrics
 from storage_benchmark.s3_client import S3Client
 
@@ -92,12 +92,20 @@ class RunJournal:
         self._started = time.perf_counter()
         self.step = "client_setup"
         experiment = config.experiment
-        datasets = [
-            {"kind": "generated_io", "workload": w.name, "object_size": w.object_size,
-             "chunk_size": w.chunk_size, "generator": IO_GENERATOR_VERSION,
-             "content_seed_source": "seed/workload/index/size/chunk_size", "seed": config.run.seed}
-            for w in config.workloads
-        ]
+        datasets = []
+        file_sources = {w.name: w for w in config.workloads if w.source_file is not None}
+        for workload in config.workloads:
+            dataset = {"workload": workload.name, "object_size": workload.object_size, "chunk_size": workload.chunk_size}
+            source_name = workload.name
+            if workload.operation in {Operation.SEQREAD, Operation.RANDOMREAD}:
+                source_name = workload.source_workload
+            source = file_sources.get(source_name)
+            if source is None:
+                dataset.update(kind="generated_io", generator=IO_GENERATOR_VERSION,
+                               content_seed_source="seed/workload/index/size/chunk_size", seed=config.run.seed)
+            else:
+                dataset.update(kind="file_io", source_file=str(source.source_file), source_sha256=source.source_sha256)
+            datasets.append(dataset)
         cog_datasets = {}
         for workload in config.cog_workloads:
             bucket = workload.bucket or settings.bucket

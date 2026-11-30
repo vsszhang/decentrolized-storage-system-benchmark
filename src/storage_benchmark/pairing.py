@@ -68,8 +68,14 @@ def _data_signature(run) -> tuple[dict, list[str]]:
         w["name"]: MultipartConfig(**w["multipart"]).upload_details(parse_size(w["object_size"]))
         for w in config.get("workloads", []) if "multipart" in w
     }
+    file_objects = {}
+    file_workloads = {}
     if config.get("workloads"):
         writes = {w["name"]: w for w in config["workloads"] if w["operation"] in {"seqwrite", "randomwrite"}}
+        file_writes = {name for name, w in writes.items() if "source_file" in w or "source_sha256" in w}
+        file_workloads = {name: name for name in file_writes}
+        file_workloads.update({w["name"]: w["source_workload"] for w in config["workloads"]
+                               if w["operation"] in {"seqread", "randomread"} and w.get("source_workload") in file_writes})
         repeats = config["run"]["repeats"]
         entries = meta.get("io_verification", [])
         expected = Counter({(name, i): repeats for name, w in writes.items() for i in range(w["iterations"])})
@@ -77,15 +83,26 @@ def _data_signature(run) -> tuple[dict, list[str]]:
         fingerprints = []
         for entry in entries:
             identity = entry.get("content_identity", {})
-            source = writes.get(identity.get("workload"), {})
-            observed[(identity.get("workload"), identity.get("index"))] += 1
+            workload_name = identity.get("workload")
+            source = writes.get(workload_name, {})
+            observed[(workload_name, identity.get("index"))] += 1
+            if workload_name in file_writes:
+                source_sha256 = source.get("source_sha256")
+                object_key = entry.get("object_key")
+                content_matches = (bool(source.get("source_file")) and _sha(source_sha256)
+                                   and source_sha256 == entry.get("sha256") == identity.get("source_sha256")
+                                   and entry.get("coverage") == "full_object" and bool(object_key)
+                                   and object_key not in file_objects)
+                file_objects[object_key] = identity
+            else:
+                content_matches = (identity.get("generator") == IO_GENERATOR_VERSION
+                                   and identity.get("seed") == config["run"]["seed"])
             if (entry.get("status") != "passed" or not _sha(entry.get("sha256"))
                     or entry.get("bytes_checked") != source.get("object_size")
                     or entry.get("bucket") != meta.get("bucket")
                     or identity.get("size") != source.get("object_size")
                     or identity.get("chunk_size") != source.get("chunk_size")
-                    or identity.get("generator") != IO_GENERATOR_VERSION
-                    or identity.get("seed") != config["run"]["seed"]):
+                    or not content_matches):
                 issues.append("io_content_not_verified")
             fingerprints.append({"identity": identity, "sha256": entry.get("sha256"), "bytes": entry.get("bytes_checked")})
         if observed != expected or not entries:
@@ -109,6 +126,11 @@ def _data_signature(run) -> tuple[dict, list[str]]:
         details = json.loads(sample.get("details") or "{}")
         if sample["operation"] in {"seqwrite", "seqread", "randomwrite", "randomread"} and not details.get("content_identity"):
             issues.append("sample_content_identity_missing")
+        if sample["workload"] in file_workloads:
+            verified_identity = file_objects.get(sample["object_key"])
+            if (verified_identity is None or verified_identity != details.get("content_identity")
+                    or verified_identity.get("workload") != file_workloads[sample["workload"]]):
+                issues.append("sample_file_identity_mismatch")
         if (sample["operation"] in {"seqwrite", "randomwrite"} and sample["workload"] in uploads
                 and details.get("upload") != uploads[sample["workload"]]):
             issues.append("sample_upload_settings_mismatch")
