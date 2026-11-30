@@ -1,0 +1,37 @@
+# Supply the confirmed RGW endpoint, region, and credentials via S3_* environment variables.
+[s3]
+endpoint_url = ""
+bucket = "zhang-ec"
+region = ""
+use_ssl = false
+
+[run]
+name = "ceph-ec-io-heavy1-formal-v1"
+output_dir = "results/ceph-ec"
+seed = 42
+repeats = 1
+cleanup = true
+
+[[workloads]]
+name = "heavy1-seq-write"
+operation = "seqwrite"
+object_size = 12923769132
+chunk_size = "8MiB"
+key_prefix = "formal/heavy1"
+source_file = "/data/heavy/heavy1.tif"
+source_sha256 = "da6c9759a5b639df46b2ddb810a57db387558f6d82536ff85050e3aad65a7f38"
+multipart = { threshold = "64MiB", part_size = "64MiB", concurrency = 1 }
+
+[[workloads]]
+name = "heavy1-seq-read"
+operation = "seqread"
+object_size = 12923769132
+chunk_size = "8MiB"
+key_prefix = "formal/heavy1"
+source_workload = "heavy1-seq-write"
+
+[experiment]
+experiment_id = "ceph-io-heavy1-formal-v1"
+backend = "ceph"
+storage_policy = "ec4_2"
+pair_index = 1
