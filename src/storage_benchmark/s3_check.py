@@ -96,19 +96,20 @@ def run_check(client: S3Client, journal: RunJournal, *, list_objects: bool = Fal
     return key
 
 
-def verify_deleted(client: S3Client, journal: RunJournal, key: str) -> None:
-    def verify() -> None:
-        try:
-            client.head_object(key)
-        except ClientError as exc:
-            if (exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404
-                    and exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}):
-                return
-            raise
-        raise CheckFailure("deleted_object_still_present")
-
+def verify_object_absent(client: S3Client, key: str) -> None:
     try:
-        _step(journal, "delete_verify", verify)
+        client.head_object(key)
+    except ClientError as exc:
+        if (exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404
+                and exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}):
+            return
+        raise
+    raise CheckFailure("deleted_object_still_present")
+
+
+def verify_deleted(client: S3Client, journal: RunJournal, key: str) -> None:
+    try:
+        _step(journal, "delete_verify", lambda: verify_object_absent(client, key))
     except (Exception, KeyboardInterrupt) as exc:
         journal.metadata["cleanup_status"] = "failed"
         journal.metadata["cleanup_errors"].append(error_record(exc, "delete_verify"))
