@@ -11,6 +11,48 @@ from storage_benchmark.run_state import RunJournal
 from storage_benchmark.s3_client import S3Client
 
 
+def fullread_memory(width: int, height: int, dtypes: list[str], bands: list[int]) -> tuple[int, int]:
+    import numpy as np
+
+    if any(not 1 <= band <= len(dtypes) for band in bands):
+        raise ValueError("Configured fullread band does not exist in the COG reference")
+    selected = [dtypes[band - 1] for band in bands]
+    decoded = width * height * sum(
+        np.dtype("complex64" if dtype == "complex_int16" else dtype).itemsize
+        for dtype in selected
+    )
+    # A preflight allowance for arrays and GDAL/process overhead, not a peak RSS prediction.
+    minimum = 2 * decoded + 512 * 1024**2 if decoded >= 1024**3 else 0
+    return decoded, minimum
+
+
+def available_linux_memory(
+    proc: Path = Path("/proc"), cgroup: Path = Path("/sys/fs/cgroup"),
+) -> int | None:
+    meminfo = proc / "meminfo"
+    if not meminfo.is_file():
+        return None
+    values = meminfo.read_text().splitlines()
+    available = next((int(row.split()[1]) * 1024 for row in values
+                      if row.startswith("MemAvailable:")), None)
+    membership = proc / "self/cgroup"
+    if available is not None and membership.is_file():
+        group = next((row[3:] for row in membership.read_text().splitlines()
+                      if row.startswith("0::")), None)
+        if group is not None:
+            current = cgroup / group.lstrip("/")
+            for directory in (current, *current.parents):
+                maximum = directory / "memory.max"
+                if maximum.is_file():
+                    limit = maximum.read_text().strip()
+                    if limit != "max":
+                        used = int((directory / "memory.current").read_text())
+                        available = min(available, max(0, int(limit) - used))
+                if directory == cgroup:
+                    break
+    return available
+
+
 def _hash_stream(stream: BinaryIO) -> tuple[str, int]:
     digest, size = hashlib.sha256(), 0
     while chunk := stream.read(1024 * 1024):
@@ -59,9 +101,8 @@ def validate_cog(
                 entry["error"] = "raster_metadata_mismatch"
                 raise ValueError("Remote raster metadata differs from local reference")
             entry.update(observed)
-            # Check a bounded set of actual timed windows per band selection,
-            # plus a small reference window for metadata/fullread-only profiles.
-            selections: dict[tuple[int, ...], list[tuple[int, ...]]] = {}
+            # Bound the checks for each access type so random reads cannot crowd out tiles.
+            selections: dict[tuple[tuple[int, ...], str], list[tuple[int, ...]]] = {}
             for sample in journal.samples:
                 if sample.object_key != key or sample.operation not in {"coginfo", "fullread", "randomwindow", "tilewindow"}:
                     continue
@@ -69,12 +110,13 @@ def validate_cog(
                 if details["bucket"] != client.bucket:
                     continue
                 bands = tuple(details["band_indexes"])
-                windows = selections.setdefault(bands, [])
                 window = details.get("window")
+                access = sample.operation if window else "reference"
+                windows = selections.setdefault((bands, access), [])
                 coordinates = tuple(window[n] for n in ("col_off", "row_off", "width", "height")) if window else (0, 0, min(64, local.width), min(64, local.height))
                 if coordinates not in windows and len(windows) < 4:
                     windows.append(coordinates)
-            for bands, windows in selections.items():
+            for (bands, _), windows in selections.items():
                 for coordinates in windows:
                     window = Window(*coordinates)
                     actual = remote.read(list(bands), window=window)

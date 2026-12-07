@@ -99,12 +99,20 @@ class CogWorkloadConfig:
 
 
 @dataclass(frozen=True)
+class CogReferenceConfig:
+    path: Path
+    size_bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
 class BenchmarkConfig:
     s3: S3Config = field(default_factory=S3Config)
     run: RunConfig = field(default_factory=RunConfig)
     workloads: list[WorkloadConfig] = field(default_factory=list)
     cog_workloads: list[CogWorkloadConfig] = field(default_factory=list)
     experiment: ExperimentConfig | None = None
+    cog_reference: CogReferenceConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -171,7 +179,15 @@ def load_config(path: Path, *, for_check: bool = False) -> BenchmarkConfig:
     workloads = [] if for_check else [_load_workload_config(item) for item in raw.get("workloads", [])]
     cog_workloads = [] if for_check else [_load_cog_workload_config(item) for item in raw.get("cog_workloads", [])]
     experiment = _load_experiment(raw["experiment"]) if "experiment" in raw else None
-    config = BenchmarkConfig(s3=s3, run=run, workloads=workloads, cog_workloads=cog_workloads, experiment=experiment)
+    reference = None
+    if not for_check and "cog_reference" in raw:
+        fields = raw["cog_reference"]
+        if not isinstance(fields, dict):
+            raise ValueError("cog_reference must be a TOML table")
+        _require_keys(fields, "path", "size_bytes", "sha256")
+        reference = CogReferenceConfig(Path(fields["path"]), fields["size_bytes"], fields["sha256"])
+    config = BenchmarkConfig(s3=s3, run=run, workloads=workloads, cog_workloads=cog_workloads,
+                             experiment=experiment, cog_reference=reference)
     _validate_config(config, require_workloads=not for_check)
     return config
 
@@ -219,6 +235,16 @@ def write_config(path: Path, config: BenchmarkConfig) -> None:
         for name in ("experiment_id", "backend", "storage_policy", "pair_index"):
             lines.append(f"{name} = {_toml_value(getattr(config.experiment, name))}")
         lines.append("")
+
+    if config.cog_reference:
+        reference = config.cog_reference
+        lines.extend([
+            "[cog_reference]",
+            f"path = {_toml_value(str(reference.path))}",
+            f"size_bytes = {reference.size_bytes}",
+            f"sha256 = {_toml_value(reference.sha256)}",
+            "",
+        ])
 
     for workload in config.workloads:
         lines.extend(
@@ -359,6 +385,16 @@ def _validate_config(config: BenchmarkConfig, *, require_workloads: bool = True)
         raise ValueError("at least one workload or cog_workload is required")
     if config.run.repeats <= 0:
         raise ValueError("run repeats must be positive")
+    if config.cog_reference:
+        reference = config.cog_reference
+        if len({w.object_key for w in config.cog_workloads}) != 1:
+            raise ValueError("[cog_reference] requires COG workloads selecting one object key")
+        if not reference.path.is_absolute():
+            raise ValueError("cog_reference.path must be an absolute path")
+        if type(reference.size_bytes) is not int or reference.size_bytes <= 0:
+            raise ValueError("cog_reference.size_bytes must be a positive integer")
+        if not isinstance(reference.sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", reference.sha256):
+            raise ValueError("cog_reference.sha256 must be a lowercase SHA-256 digest")
 
     names: set[str] = set()
     for workload in config.workloads:

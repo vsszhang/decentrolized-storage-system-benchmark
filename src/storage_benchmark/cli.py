@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Sequence
 from uuid import uuid4
 
-from storage_benchmark.config import BenchmarkConfig, S3Settings, WorkloadConfig, effective_config, load_config
+from storage_benchmark.config import BenchmarkConfig, CogOperation, S3Settings, WorkloadConfig, effective_config, load_config
 from storage_benchmark.cog_gdal import run_cog_workloads
 from storage_benchmark.io_basic import run_workloads, verify_io
-from storage_benchmark.cog_validation import describe_cog, validate_cog
+from storage_benchmark.cog_validation import available_linux_memory, describe_cog, fullread_memory, validate_cog
 from storage_benchmark.metrics import MetricRecord
 from storage_benchmark.plotting import generate_plots
 from storage_benchmark.reporting import find_latest_result_dirs, generate_compare_report
@@ -131,6 +131,10 @@ def _execute(
 ) -> int:
     try:
         config = load_config(config_path, for_check=checking)
+        if config.cog_reference:
+            if cog_object_key is not None:
+                raise ValueError("--cog-object-key cannot override a configured COG reference")
+            cog_reference = cog_reference or config.cog_reference.path
         config = _with_cog_object_key_override(config, cog_object_key)
         settings = S3Settings.from_config_and_env(config.s3)
         config = effective_config(config, settings, pair_index)
@@ -139,6 +143,11 @@ def _execute(
             if not config.cog_workloads or len({w.object_key for w in config.cog_workloads}) != 1:
                 raise ValueError("--cog-reference requires COG workloads selecting one object key")
             reference_manifest = describe_cog(cog_reference)
+            frozen = config.cog_reference
+            if frozen and (reference_manifest["size_bytes"], reference_manifest["sha256"]) != (
+                frozen.size_bytes, frozen.sha256
+            ):
+                raise ValueError("COG reference differs from the configured byte count or SHA-256")
     except Exception as exc:
         message = str(exc)
         for name in ("S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"):
@@ -164,6 +173,23 @@ def _execute(
     client = None
     status, error, failed_step = "completed", None, None
     try:
+        if config.cog_reference and reference_manifest:
+            journal.step = "cog_memory_preflight"
+            decoded, minimum = max((fullread_memory(
+                reference_manifest["width"], reference_manifest["height"],
+                reference_manifest["dtypes"], w.band_indexes,
+            ) for w in config.cog_workloads if w.operation == CogOperation.FULLREAD),
+                default=(0, 0))
+            available = available_linux_memory() if minimum else None
+            blocked = minimum > 0 and (available is None or available < minimum)
+            journal.metadata["cog_memory_preflight"] = {
+                "decoded_bytes": decoded, "minimum_available_bytes": minimum,
+                "available_bytes": available,
+            }
+            journal.save()
+            if blocked:
+                raise RuntimeError("Insufficient verified Linux memory for the configured COG fullread")
+            journal.step = "client_setup"
         client = BotoS3Client(settings)
         options = getattr(client, "connection_options", None)
         if options:
